@@ -9,8 +9,6 @@ window.dataPICVendor = [];
 let indexCheckpointAktif = 0;
 let tabApprovalAktif = 'PLN';
 
-// Isi token WA Gateway (mis. Fonnte) bila ingin kirim WA otomatis di background.
-// Kosongkan agar sistem otomatis membuka tautan wa.me siap kirim.
 const WA_GATEWAY_TOKEN = '';
 
 const ATURAN_32_PORTAL_VIP = [
@@ -56,6 +54,18 @@ function normalisasiNomorWA(no) {
   return digits;
 }
 
+function tentukanRanahNotifVIP(updateStatus) {
+  const st = String(updateStatus || '').toLowerCase();
+  const isRanahVendor =
+    st.includes('pengajuan tagihan oleh vendor') ||
+    st.includes('ditolak keuangan unit') ||
+    st.includes('ditolak keuangan pusat') ||
+    st.includes('hardcopy belum diterima di ku') ||
+    st.includes('perlu diperbaharui') ||
+    st.includes('dibatalkan');
+  return isRanahVendor ? 'VENDOR' : 'PLN';
+}
+
 async function muatDataPIC() {
   const [resPln, resVen] = await Promise.all([
     db.from('master_pic_pln').select('*').order('nama_pln', { ascending: true }),
@@ -64,6 +74,46 @@ async function muatDataPIC() {
   if (!resPln.error) window.dataPICPLN = resPln.data || [];
   if (!resVen.error) window.dataPICVendor = resVen.data || [];
   renderMasterApprovalAktif();
+}
+
+async function sinkronkanMasterDariVIP() {
+  const existingPln = new Set((window.dataPICPLN || []).map(p => normalisasiNamaVendor(p.nama_pln)));
+  const kandidatPln = new Set();
+
+  (window.dataMasterApproval || []).forEach(m => {
+    [m.requestor_user, m.status_approval].forEach(n => {
+      const clean = String(n || '').trim().toUpperCase();
+      if (clean && !clean.includes('TERBAYAR') && !clean.includes('VENDOR') && !clean.includes('PUSAT') && !clean.includes('UID')) {
+        kandidatPln.add(clean);
+      }
+    });
+  });
+
+  const rowsPlnBaru = [...kandidatPln]
+    .filter(nama => !existingPln.has(nama))
+    .map(nama_pln => ({ nama_pln, jabatan_unit: 'Approver / Requestor VIP', no_wa: '' }));
+
+  if (rowsPlnBaru.length > 0) {
+    const { error } = await db.from('master_pic_pln').upsert(rowsPlnBaru, { onConflict: 'nama_pln' });
+    if (error) { alert('Gagal sync PIC PLN: ' + error.message); return; }
+  }
+
+  const existingVen = new Set((window.dataPICVendor || []).map(v => normalisasiNamaVendor(v.vendor_name)));
+  const kandidatVen = new Set(
+    (window.dataVIP || []).map(r => normalisasiNamaVendor(r.vendor_name)).filter(Boolean)
+  );
+
+  const rowsVenBaru = [...kandidatVen]
+    .filter(v => !existingVen.has(v))
+    .map(vendor_name => ({ vendor_name, nama_pic: '-', no_wa: '' }));
+
+  if (rowsVenBaru.length > 0) {
+    const { error } = await db.from('master_pic_vendor').upsert(rowsVenBaru, { onConflict: 'vendor_name' });
+    if (error) { alert('Gagal sync PIC Vendor: ' + error.message); return; }
+  }
+
+  await muatDataPIC();
+  alert(`Sinkronisasi selesai: +${rowsPlnBaru.length} PIC PLN, +${rowsVenBaru.length} PIC Vendor.`);
 }
 
 function switchTabApproval(tab) {
@@ -104,21 +154,24 @@ function renderTabelPICPLN() {
   const kw = (document.getElementById('search-master-approval')?.value || '').toLowerCase();
   const list = (window.dataPICPLN || []).filter(p => !kw || `${p.nama_pln} ${p.jabatan_unit} ${p.no_wa}`.toLowerCase().includes(kw));
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-zinc-500">Belum ada data PIC PLN.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-zinc-500">Belum ada data PIC PLN. Klik "Sync Nama PLN & Vendor" atau "+ Tambah PIC PLN".</td></tr>`;
     return;
   }
-  tbody.innerHTML = list.map(p => `
-    <tr class="hover:bg-zinc-900/80">
-      <td class="p-2.5 font-semibold text-white">${p.nama_pln}</td>
-      <td class="p-2.5 text-zinc-300">${p.jabatan_unit || '-'}</td>
-      <td class="p-2.5 font-mono text-emerald-400">${p.no_wa}</td>
-      <td class="p-2.5 flex gap-1.5">
-        <a href="https://wa.me/${normalisasiNomorWA(p.no_wa)}" target="_blank" class="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500">WA</a>
-        <button onclick="bukaModalEditPICPLN(${p.id})" class="rounded bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white">✏️</button>
-        <button onclick="hapusPICPLN(${p.id})" class="rounded bg-rose-700 px-2.5 py-1 text-[10px] font-bold text-white">🗑️</button>
-      </td>
-    </tr>
-  `).join('');
+  tbody.innerHTML = list.map(p => {
+    const waClean = normalisasiNomorWA(p.no_wa);
+    return `
+      <tr class="hover:bg-zinc-900/80">
+        <td class="p-2.5 font-semibold text-white">${p.nama_pln}</td>
+        <td class="p-2.5 text-zinc-300">${p.jabatan_unit || '-'}</td>
+        <td class="p-2.5 font-mono ${waClean ? 'text-emerald-400' : 'text-zinc-500'}">${p.no_wa || '-'}</td>
+        <td class="p-2.5 flex gap-1.5">
+          ${waClean ? `<a href="https://wa.me/${waClean}" target="_blank" class="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500">WA</a>` : ''}
+          <button onclick="bukaModalEditPICPLN(${p.id})" class="rounded bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white">✏️</button>
+          <button onclick="hapusPICPLN(${p.id})" class="rounded bg-rose-700 px-2.5 py-1 text-[10px] font-bold text-white">🗑️</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
 function renderTabelPICVendor() {
@@ -127,21 +180,24 @@ function renderTabelPICVendor() {
   const kw = (document.getElementById('search-master-approval')?.value || '').toLowerCase();
   const list = (window.dataPICVendor || []).filter(v => !kw || `${v.vendor_name} ${v.nama_pic} ${v.no_wa}`.toLowerCase().includes(kw));
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-zinc-500">Belum ada data PIC Vendor.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-zinc-500">Belum ada data PIC Vendor. Klik "Sync Nama PLN & Vendor" atau "+ Tambah PIC Vendor".</td></tr>`;
     return;
   }
-  tbody.innerHTML = list.map(v => `
-    <tr class="hover:bg-zinc-900/80">
-      <td class="p-2.5 font-semibold text-amber-300">${v.vendor_name}</td>
-      <td class="p-2.5 text-white">${v.nama_pic}</td>
-      <td class="p-2.5 font-mono text-emerald-400">${v.no_wa}</td>
-      <td class="p-2.5 flex gap-1.5">
-        <a href="https://wa.me/${normalisasiNomorWA(v.no_wa)}" target="_blank" class="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500">WA</a>
-        <button onclick="bukaModalEditPICVendor(${v.id})" class="rounded bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white">✏️</button>
-        <button onclick="hapusPICVendor(${v.id})" class="rounded bg-rose-700 px-2.5 py-1 text-[10px] font-bold text-white">🗑️</button>
-      </td>
-    </tr>
-  `).join('');
+  tbody.innerHTML = list.map(v => {
+    const waClean = normalisasiNomorWA(v.no_wa);
+    return `
+      <tr class="hover:bg-zinc-900/80">
+        <td class="p-2.5 font-semibold text-amber-300">${v.vendor_name}</td>
+        <td class="p-2.5 text-white">${v.nama_pic || '-'}</td>
+        <td class="p-2.5 font-mono ${waClean ? 'text-emerald-400' : 'text-zinc-500'}">${v.no_wa || '-'}</td>
+        <td class="p-2.5 flex gap-1.5">
+          ${waClean ? `<a href="https://wa.me/${waClean}" target="_blank" class="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500">WA</a>` : ''}
+          <button onclick="bukaModalEditPICVendor(${v.id})" class="rounded bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white">✏️</button>
+          <button onclick="hapusPICVendor(${v.id})" class="rounded bg-rose-700 px-2.5 py-1 text-[10px] font-bold text-white">🗑️</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
 function bukaModalEditPICPLN(id = null) {
@@ -152,7 +208,7 @@ function bukaModalEditPICPLN(id = null) {
     <div class="space-y-3">
       <div><label class="text-zinc-400 text-xs">Nama Pegawai / Approver PLN *</label><input type="text" id="pic-pln-nama" required value="${item ? item.nama_pln : ''}" placeholder="Contoh: MULIYA DEWI" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white uppercase" /></div>
       <div><label class="text-zinc-400 text-xs">Jabatan / Unit</label><input type="text" id="pic-pln-jabatan" value="${item ? item.jabatan_unit || '' : ''}" placeholder="Contoh: Asman KU / User TL" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white" /></div>
-      <div><label class="text-zinc-400 text-xs">Nomor WhatsApp *</label><input type="text" id="pic-pln-wa" required value="${item ? item.no_wa : ''}" placeholder="Contoh: 081234567890" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white font-mono" /></div>
+      <div><label class="text-zinc-400 text-xs">Nomor WhatsApp *</label><input type="text" id="pic-pln-wa" required value="${item ? item.no_wa || '' : ''}" placeholder="Contoh: 081234567890" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white font-mono" /></div>
       <div class="flex justify-end gap-2 pt-2">
         <button type="button" onclick="tutupEditModal()" class="rounded-lg bg-zinc-800 px-4 py-2 text-xs text-zinc-300">Batal</button>
         <button type="submit" class="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white">Simpan PIC PLN</button>
@@ -187,8 +243,8 @@ function bukaModalEditPICVendor(id = null) {
         <input type="text" id="pic-ven-pt" list="datalist-vendor-vip" required value="${item ? item.vendor_name : ''}" placeholder="Contoh: PT BANGUN SEJAHTERA ABADIJAYA" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white uppercase" />
         <datalist id="datalist-vendor-vip">${daftarVendorUnik.map(v => `<option value="${v}"></option>`).join('')}</datalist>
       </div>
-      <div><label class="text-zinc-400 text-xs">Nama PIC Vendor *</label><input type="text" id="pic-ven-nama" required value="${item ? item.nama_pic : ''}" placeholder="Contoh: Budi Santoso" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white" /></div>
-      <div><label class="text-zinc-400 text-xs">Nomor WhatsApp *</label><input type="text" id="pic-ven-wa" required value="${item ? item.no_wa : ''}" placeholder="Contoh: 081234567890" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white font-mono" /></div>
+      <div><label class="text-zinc-400 text-xs">Nama PIC Vendor *</label><input type="text" id="pic-ven-nama" required value="${item ? item.nama_pic || '' : ''}" placeholder="Contoh: Budi Santoso" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white" /></div>
+      <div><label class="text-zinc-400 text-xs">Nomor WhatsApp *</label><input type="text" id="pic-ven-wa" required value="${item ? item.no_wa || '' : ''}" placeholder="Contoh: 081234567890" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white font-mono" /></div>
       <div class="flex justify-end gap-2 pt-2">
         <button type="button" onclick="tutupEditModal()" class="rounded-lg bg-zinc-800 px-4 py-2 text-xs text-zinc-300">Batal</button>
         <button type="submit" class="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white">Simpan PIC Vendor</button>
@@ -241,16 +297,29 @@ async function kirimNotifWAPIC(noWa, pesanText) {
   window.open(`https://wa.me/${target}?text=${encodeURIComponent(pesanText)}`, '_blank');
 }
 
-function cariPICPLNDariNama(nama) {
-  const key = String(nama || '').trim().toUpperCase();
-  if (!key) return null;
-  return (window.dataPICPLN || []).find(p => p.nama_pln.trim().toUpperCase() === key) || null;
+function cariPICPLNCerdas(approverTujuan, requestor) {
+  const candidates = [approverTujuan, requestor]
+    .map(s => normalisasiNamaVendor(s))
+    .filter(Boolean);
+
+  for (const key of candidates) {
+    const exact = (window.dataPICPLN || []).find(p => normalisasiNamaVendor(p.nama_pln) === key);
+    if (exact) return exact;
+  }
+  for (const key of candidates) {
+    const partial = (window.dataPICPLN || []).find(p => {
+      const dbName = normalisasiNamaVendor(p.nama_pln);
+      return dbName && (dbName.includes(key) || key.includes(dbName));
+    });
+    if (partial) return partial;
+  }
+  return null;
 }
 
 function cariPICVendorDariPT(vendorName) {
-  const key = String(vendorName || '').trim().toUpperCase();
+  const key = normalisasiNamaVendor(vendorName);
   if (!key) return null;
-  return (window.dataPICVendor || []).find(v => v.vendor_name.trim().toUpperCase() === key) || null;
+  return (window.dataPICVendor || []).find(v => normalisasiNamaVendor(v.vendor_name) === key) || null;
 }
 
 function cariIndexCheckpointTerdekat(rowData) {
@@ -328,239 +397,3 @@ function hitungKoordinat32PetakU() {
 }
 
 function bangunPathRelPetakU(titikList) {
-  if (!titikList.length) return '';
-  let d = `M ${titikList[0].x} ${titikList[0].y}`;
-  for (let i = 1; i < titikList.length; i++) {
-    const prev = titikList[i - 1], curr = titikList[i];
-    if (prev.row === curr.row) d += ` L ${curr.x} ${curr.y}`;
-    else {
-      const offsetU = prev.arah === 1 ? 38 : -38;
-      const midY = (prev.y + curr.y) / 2;
-      d += ` L ${prev.x + offsetU} ${prev.y} Q ${prev.x + offsetU + (prev.arah * 14)} ${midY}, ${curr.x + offsetU} ${curr.y} L ${curr.x} ${curr.y}`;
-    }
-  }
-  return d;
-}
-
-async function renderGrafikTimelineKontrak(submissionNo, row, overrideAturan = null) {
-  window._rowVIPAktif = row;
-  const container = document.getElementById('roket-lanes-container');
-  const listLogEl = document.getElementById('timeline-kontrak-riwayat');
-  if (!container) return;
-
-  const isManajemen = userProfile && userProfile.role === 'manajemen';
-  const aktif = overrideAturan || dapatkanAturanCheckpoint(indexCheckpointAktif);
-  const idxAktif = aktif.no - 1;
-  const persen = Math.round((aktif.no / 32) * 100);
-  const titik32 = hitungKoordinat32PetakU();
-  const pathFullD = bangunPathRelPetakU(titik32);
-  const pathDilaluiD = bangunPathRelPetakU(titik32.slice(0, idxAktif + 1));
-  const titikKereta = titik32[idxAktif];
-  const rotasiKereta = titikKereta.arah === 1 ? 0 : 180;
-  const offsetYKereta = titikKereta.row === 0 ? 22 : -22;
-
-  container.innerHTML = `
-    <div class="rounded-xl border border-zinc-800 bg-zinc-950 p-2.5 space-y-2.5">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
-        <div class="flex flex-wrap items-center gap-2 text-[11px]">
-          <span class="rounded bg-emerald-500/20 border border-emerald-400/50 px-2 py-0.5 text-[10px] font-extrabold text-emerald-300">STEP ${aktif.no} / 32 (${persen}%)</span>
-          <strong class="text-white">${aktif.update}</strong>
-        </div>
-        ${isManajemen ? `
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button type="button" id="btn-cp-mundur" class="rounded border border-amber-500/50 bg-amber-950/60 px-2.5 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-900/70">⬅ Mundur</button>
-            <button type="button" id="btn-cp-maju" class="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500">Maju ➡</button>
-            <select id="sel-cp-langsung" class="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-200 max-w-[240px]">
-              ${ATURAN_32_PORTAL_VIP.map(a => `<option value="${a.no - 1}" ${a.no === aktif.no ? 'selected' : ''}>${a.no}. ${a.update}</option>`).join('')}
-            </select>
-          </div>
-        ` : ''}
-      </div>
-      <div class="relative w-full rounded-xl border border-zinc-800 bg-[#090d12] p-1.5">
-        <svg viewBox="0 0 1000 344" class="w-full h-auto max-h-[300px] select-none">
-          <path d="${pathFullD}" fill="none" stroke="#27272a" stroke-width="22" stroke-linejoin="round" stroke-linecap="round" />
-          <path d="${pathDilaluiD}" fill="none" stroke="#10b981" stroke-width="6" stroke-linejoin="round" stroke-linecap="round" opacity="0.85" />
-          ${titik32.map(pt => {
-            const isAktif = pt.idx === idxAktif, sudahLewat = pt.idx < idxAktif;
-            return `<g ${isManajemen ? `onclick="sinkronkanFormDenganCheckpoint(window._rowVIPAktif, ${pt.idx})" style="cursor:pointer;"` : ''}>
-              <circle cx="${pt.x}" cy="${pt.y}" r="${isAktif ? 16 : 13}" fill="${isAktif ? '#064e3b' : sudahLewat ? '#052e16' : '#18181b'}" stroke="${isAktif ? '#34d399' : sudahLewat ? '#10b981' : '#52525b'}" stroke-width="${isAktif ? 2.5 : 1.5}" />
-              <text x="${pt.x}" y="${pt.y + 3.5}" text-anchor="middle" font-size="9.5" font-weight="800" fill="${isAktif ? '#6ee7b7' : sudahLewat ? '#34d399' : '#e4e4e7'}">${pt.no}</text>
-            </g>`;
-          }).join('')}
-          <g transform="translate(${titikKereta.x}, ${titikKereta.y + offsetYKereta}) rotate(${rotasiKereta})">
-            <rect x="-10" y="-8" width="28" height="16" rx="4" fill="#10b981" stroke="#ecfdf5" stroke-width="1.6" />
-          </g>
-        </svg>
-      </div>
-    </div>
-  `;
-
-  document.getElementById('btn-cp-mundur')?.addEventListener('click', () => sinkronkanFormDenganCheckpoint(row, indexCheckpointAktif - 1));
-  document.getElementById('btn-cp-maju')?.addEventListener('click', () => sinkronkanFormDenganCheckpoint(row, indexCheckpointAktif + 1));
-  document.getElementById('sel-cp-langsung')?.addEventListener('change', (ev) => sinkronkanFormDenganCheckpoint(row, Number(ev.target.value)));
-
-  if (listLogEl) {
-    const { data: logs } = await db.from('audit_log_mbo').select('*').eq('modul', 'VIP').eq('record_key', submissionNo).order('created_at', { ascending: false });
-    listLogEl.innerHTML = (!logs || logs.length === 0)
-      ? `<div class="text-[10px] text-zinc-500 italic">Belum ada riwayat perubahan tercatat.</div>`
-      : logs.map(l => `<div class="flex items-start justify-between gap-2 border-b border-zinc-800/80 py-1 text-[10px]"><div class="truncate"><span class="font-semibold text-amber-300">${l.field_diubah}:</span> <span class="text-zinc-300">${l.nilai_baru || '-'}</span></div><span class="font-mono text-[9.5px] text-zinc-400">${new Date(l.created_at).toLocaleString('id-ID')}</span></div>`).join('');
-  }
-}
-
-async function kirimNotifUpdateVIPCerdas(rowLama, rowBaru, perubahanList) {
-  if (!perubahanList || perubahanList.length === 0) return;
-
-  const bpmBaru = tentukanStatusBPM(rowBaru);
-  const updateStatus = bpmBaru.updateStatus;
-  const approverTujuan = cariNamaStatusApproval(updateStatus, rowBaru.requestor);
-  const stLow = updateStatus.toLowerCase();
-  const waktuWib = new Date().toLocaleString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const isOlehVendor = userProfile.role === 'vendor';
-  const cekVendor = cekTahapAksiVendor(updateStatus);
-
-  const semuaVip = typeof dapatkanDataVIPTerfilterRole === 'function' ? dapatkanDataVIPTerfilterRole() : (window.dataVIP || []);
-  const jumlahBerkasApprover = semuaVip.filter(r => {
-    const bpm = tentukanStatusBPM(r);
-    if (bpm.kategori === 'Terbayar') return false;
-    return cariNamaStatusApproval(bpm.updateStatus, r.requestor).toLowerCase() === approverTujuan.toLowerCase();
-  }).length;
-
-  const pengupdate = isOlehVendor ? `${rowBaru.vendor_name || userProfile.username} (VENDOR)` : `${userProfile.username} (MANAJEMEN)`;
-  const rincianText = perubahanList.map(p => `  • <b>${p.field}:</b> <code>${p.lama || '-'}</code> ➔ <code>${p.baru || '-'}</code>`).join('\n');
-
-  let blokTindakLanjut = '';
-  if (stLow.includes('terbayar')) blokTindakLanjut = `✅ <b>STATUS AKHIR:</b> Tagihan telah <b>TERBAYAR (LUNAS)</b>.`;
-  else if (isOlehVendor) {
-    const targetVerifikator = rowBaru.requestor ? rowBaru.requestor : approverTujuan;
-    blokTindakLanjut = `☑️ <b>KONFIRMASI PROGRES DARI VENDOR:</b> Vendor telah menceklis penyelesaian pada tahap <b>${updateStatus}</b>.\n👉 <b>MOHON TINDAK LANJUT VERIFIKASI OLEH: <u>${targetVerifikator}</u></b>`;
-  } else if (cekVendor.isAksiVendor) {
-    blokTindakLanjut = `📣 <b>TINDAK LANJUT VENDOR (${rowBaru.vendor_name || 'Vendor'}):</b>\nStatus saat ini: <b>${updateStatus}</b>. Silakan login ke Portal Monitoring VIP dan centang konfirmasi progres setelah berkas dilengkapi.`;
-  } else {
-    blokTindakLanjut = `👉 <b>TAHAP SELANJUTNYA KEPADA: <u>${approverTujuan}</u></b>\n📌 Menginfokan ada <b>${jumlahBerkasApprover} tagihan</b> di antrean VIP Saudara (<b>${approverTujuan}</b>) yang belum ditindaklanjuti.`;
-  }
-
-  const pesanLengkap =
-    `🚆 <b>UPDATE PROGRES VIP — UP3 MUARA BUNGO</b>\n━━━━━━━━━━━━━━━━━━━━━━\n` +
-    `🧾 <b>No Submission:</b> <code>${rowBaru.submission_number}</code>\n🏢 <b>Vendor:</b> ${rowBaru.vendor_name || '-'}\n` +
-    `👤 <b>Requestor:</b> ${rowBaru.requestor || '-'}\n✍️ <b>Diupdate Oleh:</b> ${pengupdate}\n` +
-    `📊 <b>Update Status:</b> <b>${updateStatus}</b>\n🕒 <b>Waktu:</b> ${waktuWib} WIB\n━━━━━━━━━━━━━━━━━━━━━━\n` +
-    `${blokTindakLanjut}\n\n<b>Rincian Perubahan:</b>\n${rincianText}`;
-
-  await kirimNotifikasiTelegram(pesanLengkap);
-
-  const pesanWA =
-    `*UPDATE PROGRES VIP — UP3 MUARA BUNGO*\n` +
-    `No Submission: ${rowBaru.submission_number}\n` +
-    `Vendor: ${rowBaru.vendor_name || '-'}\n` +
-    `Status Terbaru: ${updateStatus}\n` +
-    `Tujuan Tindak Lanjut: ${approverTujuan}\n` +
-    `Diupdate oleh: ${pengupdate}`;
-
-  const picPln = cariPICPLNDariNama(approverTujuan) || cariPICPLNDariNama(rowBaru.requestor);
-  const picVendor = cariPICVendorDariPT(rowBaru.vendor_name);
-  if (picPln && picPln.no_wa) await kirimNotifWAPIC(picPln.no_wa, pesanWA);
-  if (picVendor && picVendor.no_wa) await kirimNotifWAPIC(picVendor.no_wa, pesanWA);
-}
-
-async function kirimNotifKolektifTelegram(tipe) {
-  const data = window.dataVIP || [];
-  const belumLunas = data.filter(r => tentukanStatusBPM(r).kategori !== 'Terbayar');
-  if (belumLunas.length === 0) { alert('Seluruh tagihan VIP sudah lunas.'); return; }
-  if (!confirm(`Kirim rekap pengingat kolektif ${tipe === 'USER' ? 'User Approver' : 'Vendor Pelaksana'} ke Grup Telegram sekarang?`)) return;
-
-  const waktuWib = new Date().toLocaleString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-  let pesan = '';
-
-  if (tipe === 'USER') {
-    const mapUser = {};
-    belumLunas.forEach(r => {
-      const { updateStatus } = tentukanStatusBPM(r);
-      const stLow = updateStatus.toLowerCase();
-      if (stLow.includes('pengajuan tagihan oleh vendor') || stLow.includes('ditolak keuangan') || stLow.includes('pusat') || stLow.includes('uid') || stLow.includes('menunggu pembayaran')) return;
-      const approver = cariNamaStatusApproval(updateStatus, r.requestor);
-      if (!mapUser[approver]) mapUser[approver] = { count: 0, rincian: {} };
-      mapUser[approver].count += 1;
-      mapUser[approver].rincian[updateStatus] = (mapUser[approver].rincian[updateStatus] || 0) + 1;
-    });
-    const entries = Object.entries(mapUser).sort((a, b) => b[1].count - a[1].count);
-    if (!entries.length) { alert('Tidak ada berkas yang menunggu approval di tingkat User/Unit.'); return; }
-    const barisList = entries.map(([nama, info], i) => `${i + 1}. <b>${nama}</b> — Total: <b>${info.count} berkas</b>\n` + Object.entries(info.rincian).map(([st, jml]) => `   • ${st}: <b>${jml} berkas</b>`).join('\n')).join('\n\n');
-    pesan = `📢 <b>REMINDER APPROVAL VIP — UP3 MUARA BUNGO</b>\n🕒 <i>${waktuWib} WIB</i>\n━━━━━━━━━━━━━━━━━━━━━━\n${barisList}\n━━━━━━━━━━━━━━━━━━━━━━\n<i>Dikirim oleh: ${userProfile.username}</i>`;
-  } else {
-    const mapVendor = {};
-    belumLunas.forEach(r => {
-      const { updateStatus, kategori } = tentukanStatusBPM(r);
-      const stLow = updateStatus.toLowerCase();
-      if (!(kategori === 'Reject / Revisi' || stLow.includes('pengajuan tagihan oleh vendor') || stLow.includes('hardcopy belum diterima di ku'))) return;
-      const vName = (r.vendor_name || 'Vendor Belum Terdefinisi').trim();
-      if (!mapVendor[vName]) mapVendor[vName] = { count: 0, rincian: {} };
-      mapVendor[vName].count += 1;
-      mapVendor[vName].rincian[updateStatus] = (mapVendor[vName].rincian[updateStatus] || 0) + 1;
-    });
-    const entries = Object.entries(mapVendor).sort((a, b) => b[1].count - a[1].count);
-    if (!entries.length) { alert('Tidak ada tunggakan/revisi di sisi Vendor.'); return; }
-    const barisList = entries.map(([vName, info], i) => `${i + 1}. <b>${vName}</b> — Total: <b>${info.count} berkas</b>\n` + Object.entries(info.rincian).map(([st, jml]) => `   • ${st}: <b>${jml} berkas</b>`).join('\n')).join('\n\n');
-    pesan = `⚠️ <b>REMINDER BERKAS VENDOR — UP3 MUARA BUNGO</b>\n🕒 <i>${waktuWib} WIB</i>\n━━━━━━━━━━━━━━━━━━━━━━\n${barisList}\n━━━━━━━━━━━━━━━━━━━━━━\n<i>Dikirim oleh: ${userProfile.username}</i>`;
-  }
-
-  await kirimNotifikasiTelegram(pesan);
-  alert(`✅ Notifikasi kolektif ${tipe === 'USER' ? 'User Approver' : 'Vendor'} berhasil dikirim ke Grup Telegram!`);
-}
-
-function renderTabelMasterApproval() {
-  const tbody = document.getElementById('tbody-master-approval');
-  if (!tbody) return;
-  const kw = (document.getElementById('search-master-approval')?.value || '').toLowerCase();
-  const list = (window.dataMasterApproval || []).filter(m => !kw || `${m.update_status} ${m.requestor_user} ${m.status_approval}`.toLowerCase().includes(kw));
-  if (!list.length) { tbody.innerHTML = `<tr><td colspan="4" class="p-6 text-center text-zinc-500">Belum ada data aturan approval.</td></tr>`; return; }
-  tbody.innerHTML = list.map(m => `
-    <tr class="hover:bg-zinc-900/80">
-      <td class="p-2.5 font-semibold text-zinc-200">${m.update_status}</td>
-      <td class="p-2.5 text-sky-400">${m.requestor_user || '<span class="text-zinc-500 italic">(Semua User / Umum)</span>'}</td>
-      <td class="p-2.5 font-bold text-emerald-400">${m.status_approval}</td>
-      <td class="p-2.5 flex gap-1.5">
-        <button onclick="bukaModalEditApproval(${m.id})" class="rounded bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-amber-500">✏️ Edit</button>
-        <button onclick="hapusAturanApproval(${m.id})" class="rounded bg-rose-700 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-rose-600">🗑️</button>
-      </td>
-    </tr>
-  `).join('');
-}
-
-function bukaModalEditApproval(id = null) {
-  const item = id ? (window.dataMasterApproval || []).find(m => m.id === id) : null;
-  document.getElementById('edit-modal-title').textContent = item ? 'Edit Aturan User & Status Approval' : 'Tambah Aturan User & Status Approval';
-  const statusUnik = [...new Set(ATURAN_32_PORTAL_VIP.map(m => m.update))];
-  const form = document.getElementById('edit-modal-form');
-  form.innerHTML = `
-    <div class="space-y-3">
-      <div><label class="text-zinc-400">Update Status (BPM VIP)</label><select id="ap-update-status" required class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white">${statusUnik.map(s => `<option value="${s}" ${item && item.update_status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
-      <div><label class="text-zinc-400">Nama User / Requestor</label><input type="text" id="ap-requestor" value="${item ? item.requestor_user : ''}" placeholder="Contoh: CINDHY NATHASYA SIDABUTAR, A.MD" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white uppercase" /></div>
-      <div><label class="text-zinc-400">Status Approval (Nama Pegawai Tujuan Tindak Lanjut) *</label><input type="text" id="ap-status-approval" required value="${item ? item.status_approval : ''}" placeholder="Contoh: KHAIRUL MUSTAFA" class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-white uppercase" /></div>
-      <div class="flex justify-end gap-2 pt-3">
-        <button type="button" onclick="tutupEditModal()" class="rounded-lg bg-zinc-800 px-4 py-2 text-zinc-300">Batal</button>
-        <button type="submit" class="rounded-lg bg-emerald-600 px-4 py-2 font-bold text-white hover:bg-emerald-500">Simpan Aturan</button>
-      </div>
-    </div>
-  `;
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
-    const payload = {
-      update_status: document.getElementById('ap-update-status').value.trim(),
-      requestor_user: document.getElementById('ap-requestor').value.trim().toUpperCase(),
-      status_approval: document.getElementById('ap-status-approval').value.trim().toUpperCase(),
-      updated_at: new Date().toISOString()
-    };
-    const res = item ? await db.from('master_approval_vip').update(payload).eq('id', item.id) : await db.from('master_approval_vip').insert([payload]);
-    if (res.error) { alert('Gagal menyimpan aturan: ' + res.error.message); return; }
-    tutupEditModal();
-    await muatSemuaData();
-  };
-  document.getElementById('edit-modal').classList.remove('hidden');
-}
-
-async function hapusAturanApproval(id) {
-  if (!confirm('Hapus aturan user approval ini?')) return;
-  const { error } = await db.from('master_approval_vip').delete().eq('id', id);
-  if (error) { alert('Gagal menghapus: ' + error.message); return; }
-  await muatSemuaData();
-}
